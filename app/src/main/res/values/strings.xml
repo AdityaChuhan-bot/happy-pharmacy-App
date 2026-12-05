@@ -1,0 +1,29 @@
+<resources>
+    <string name="app_name">Happy Pharmacy Khata</string>
+    <string name="business_default_name">HAPPY PHARMACY</string>
+    <string name="nav_dashboard">Home</string>
+    <string name="nav_customers">Customers</string>
+    <string name="nav_suppliers">Suppliers</string>
+    <string name="nav_billing">Billing</string>
+    <string name="nav_more">More</string>
+    <string name="action_add_credit">Give Credit</string>
+    <string name="action_receive_payment">Receive Payment</string>
+    <string name="action_supplier_credit">Credit Purchase</string>
+    <string name="action_supplier_payment">Pay Supplier</string>
+    <string name="action_new_invoice">New Invoice</string>
+    <string name="action_share_whatsapp">WhatsApp</string>
+    <string name="action_share_sms">SMS</string>
+    <string name="action_export_pdf">PDF</string>
+    <string name="action_print">Print</string>
+    <string name="cd_back">Navigate back</string>
+    <string name="cd_search">Search</string>
+    <string name="cd_clear_search">Clear search</string>
+    <string name="cd_switch_to_dark_mode">Switch to dark mode</string>
+    <string name="cd_switch_to_light_mode">Switch to light mode</string>
+    <string name="theme_appearance_title">Theme &amp; Appearance</string>
+    <string name="theme_palette_label">Color Palette</string>
+    <string name="theme_appearance_label">Appearance</string>
+    <string name="theme_mode_light">Light</string>
+    <string name="theme_mode_dark">Dark</string>
+    <string name="theme_mode_system">System</string>
+</resources>

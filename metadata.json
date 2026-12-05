@@ -1,0 +1,6 @@
+{
+  "name": "Happy Pharmacy Khata",
+  "description": "Offline-first credit/debit ledger (Khata), GST invoice billing, WhatsApp/SMS templates, role-based staff accounts, and encrypted backup app for Happy Pharmacy.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
