@@ -34,6 +34,12 @@ interface AccountDao {
     @Query("SELECT COALESCE(SUM(CASE WHEN balancePaise > 0 THEN balancePaise ELSE 0 END), 0) FROM accounts WHERE category = :category AND isActive = 1")
     fun observeTotalPositiveBalance(category: AccountCategory): Flow<Long>
 
+    @Query("SELECT COALESCE(SUM(CASE WHEN balancePaise > 0 THEN balancePaise ELSE 0 END), 0) FROM accounts WHERE category = :category AND isActive = 1")
+    suspend fun getTotalPositiveBalance(category: AccountCategory): Long
+
+    @Query("SELECT COUNT(*) FROM accounts")
+    suspend fun getCount(): Int
+
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insert(account: AccountEntity)
 
@@ -99,6 +105,9 @@ interface LedgerDao {
     @Query("SELECT * FROM ledger_transactions ORDER BY createdAtMs ASC")
     suspend fun getAllSnapshot(): List<LedgerTransactionEntity>
 
+    @Query("SELECT COUNT(*) FROM ledger_transactions")
+    suspend fun getCount(): Int
+
     @Query("SELECT * FROM ledger_transactions WHERE transactionDateMs BETWEEN :fromMs AND :toMs ORDER BY transactionDateMs DESC")
     suspend fun getInDateRange(fromMs: Long, toMs: Long): List<LedgerTransactionEntity>
 
@@ -156,6 +165,9 @@ interface InvoiceDao {
 
     @Query("SELECT * FROM invoices ORDER BY createdAtMs ASC")
     suspend fun getAllInvoicesSnapshot(): List<InvoiceEntity>
+
+    @Query("SELECT COUNT(*) FROM invoices")
+    suspend fun getCount(): Int
 
     @Query("SELECT * FROM invoice_items ORDER BY invoiceId ASC, serialNo ASC")
     suspend fun getAllItemsSnapshot(): List<InvoiceItemEntity>

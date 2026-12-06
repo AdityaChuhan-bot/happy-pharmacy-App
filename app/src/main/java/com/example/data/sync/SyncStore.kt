@@ -13,8 +13,10 @@ import com.example.data.local.PendingSyncOpEntity
 import com.example.data.local.SyncConflictEntity
 import com.example.data.local.SyncStateMetaEntity
 import com.example.data.remote.SyncChangesResponseDto
+import com.example.data.remote.SyncTotalsDto
 import com.example.data.sync.SyncMappers.toEntities
 import com.example.data.sync.SyncMappers.toEntity
+import com.example.domain.model.AccountCategory
 import com.example.domain.model.PendingSyncStatus
 import com.example.domain.model.SyncMode
 import com.example.domain.model.SyncOpEntityType
@@ -108,6 +110,7 @@ interface SyncStore {
     suspend fun getLocalSettings(): BusinessSettingsEntity
     suspend fun loadLocalMigrationSnapshot(): LocalMigrationSnapshot
     suspend fun verifyAllLocalAccountBalances(): List<String>
+    suspend fun computeLocalSyncTotals(): SyncTotalsDto? = null
     suspend fun recordAuditLog(log: AuditLogEntity)
 }
 
@@ -439,6 +442,18 @@ class RoomSyncStore(private val db: AppDatabase) : SyncStore {
             }
         }
         return mismatches
+    }
+
+    override suspend fun computeLocalSyncTotals(): SyncTotalsDto {
+        return db.withTransaction {
+            SyncTotalsDto(
+                customerReceivablePaise = db.accountDao().getTotalPositiveBalance(AccountCategory.CUSTOMER),
+                supplierPayablePaise = db.accountDao().getTotalPositiveBalance(AccountCategory.SUPPLIER),
+                accountCount = db.accountDao().getCount(),
+                transactionCount = db.ledgerDao().getCount(),
+                invoiceCount = db.invoiceDao().getCount()
+            )
+        }
     }
 
     override suspend fun recordAuditLog(log: AuditLogEntity) {

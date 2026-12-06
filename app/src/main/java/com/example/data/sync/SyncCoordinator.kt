@@ -767,6 +767,8 @@ class SyncCoordinator(
         var retriedFullResync = false
         var shouldSendFinalAck = false
 
+        var totalsWarning: String? = null
+
         while (hasMore && pages < 100) {
             val pageLimit = if (cursor == 0L) 500 else 200
             val resp = apiService.getSyncChanges(
@@ -830,6 +832,28 @@ class SyncCoordinator(
             pages++
             shouldSendFinalAck = true
 
+            // Verify local Room totals against desktop's authoritative SyncTotalsDto at the end of a pull.
+            // If an already-paired device previously skipped initial records (stale cursor), auto-heal once
+            // by resetting cursor to 0 and pulling a full authoritative snapshot.
+            val serverTotals = body.totals
+            if (!hasMore && serverTotals != null && store.getDrainableOpsFifo().isEmpty()) {
+                val localTotals = store.computeLocalSyncTotals()
+                if (localTotals != null && localTotals != serverTotals) {
+                    if (cursor > 0L && !retriedFullResync && !body.isFullSnapshot) {
+                        store.resetCursorForFullResync()
+                        cursor = 0L
+                        retriedFullResync = true
+                        hasMore = true
+                        shouldSendFinalAck = false
+                        continue
+                    } else {
+                        totalsWarning = "Totals mismatch with desktop (local recv=${localTotals.customerReceivablePaise}p vs desktop=${serverTotals.customerReceivablePaise}p). Check un-migrated local entries or run Full Re-Sync."
+                    }
+                } else {
+                    totalsWarning = null
+                }
+            }
+
             // Acknowledge each intermediate page in multi-page pulls so progress survives interruption
             if (hasMore) {
                 val ackRevoked = sendCommitAck(cursor)
@@ -841,6 +865,9 @@ class SyncCoordinator(
         }
 
         store.markSynced(cursor, System.currentTimeMillis())
+        if (totalsWarning != null) {
+            store.setLastError(totalsWarning)
+        }
 
         // Strict commit-before-ack: only acknowledge OK after Room has committed the final cursor
         if (shouldSendFinalAck) {

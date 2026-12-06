@@ -1079,6 +1079,132 @@ class WindowsSyncContractUnitTest {
     }
 
     // -----------------------------------------------------------------------
+    // Scenario 10: Already-paired device with stale cursor (#2) auto-heals via SyncTotalsDto mismatch
+    // -----------------------------------------------------------------------
+
+    @Test
+    fun scenario10_staleCursorTotalsMismatchAutoHealsWithFullSnapshot() = runBlocking {
+        val desktopId = "win-desk-06"
+        val heldCert = buildHeldCert()
+        val pin = PinEncoding.computeSpkiPinSha256(heldCert.certificate)
+        val requestedSyncPaths = CopyOnWriteArrayList<String>()
+        val recordedAcks = CopyOnWriteArrayList<SyncAckRequestDto>()
+
+        val desktopTotals = SyncTotalsDto(
+            customerReceivablePaise = 62200L,
+            supplierPayablePaise = 0L,
+            accountCount = 1,
+            transactionCount = 1,
+            invoiceCount = 0
+        )
+
+        val dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path?.substringBefore('?') ?: ""
+                return when (path) {
+                    "/api/v1/health" -> MockResponse().setResponseCode(200).setBody(healthJson(desktopId, pin, 2L))
+                    "/api/v1/sync/changes" -> {
+                        val fullPath = request.path.orEmpty()
+                        requestedSyncPaths.add(fullPath)
+                        if (fullPath.contains("sinceCursor=2")) {
+                            // Stale cursor #2 -> server returns empty delta, but authoritative totals show ₹622.00!
+                            MockResponse().setResponseCode(200).setBody(
+                                moshi.adapter(SyncChangesResponseDto::class.java).toJson(
+                                    SyncChangesResponseDto(
+                                        fromCursor = 2L,
+                                        nextCursor = 2L,
+                                        serverLatestCursor = 2L,
+                                        hasMore = false,
+                                        isFullSnapshot = false,
+                                        totals = desktopTotals
+                                    )
+                                )
+                            )
+                        } else {
+                            // Auto-healed full snapshot sinceCursor=0&limit=500 returns adi / ₹622.00
+                            MockResponse().setResponseCode(200).setBody(
+                                moshi.adapter(SyncChangesResponseDto::class.java).toJson(
+                                    SyncChangesResponseDto(
+                                        fromCursor = 0L,
+                                        nextCursor = 2L,
+                                        serverLatestCursor = 2L,
+                                        hasMore = false,
+                                        isFullSnapshot = true,
+                                        accounts = listOf(
+                                            AccountDto(
+                                                id = "acc-adi",
+                                                category = "CUSTOMER",
+                                                name = "adi",
+                                                balancePaise = 62200L,
+                                                recordVersion = 1,
+                                                serverRevision = 2L,
+                                                createdAtMs = 1000L,
+                                                updatedAtMs = 2000L
+                                            )
+                                        ),
+                                        transactions = listOf(
+                                            LedgerTransactionDto(
+                                                id = "txn-adi-open",
+                                                idempotencyKey = "txn-adi-open",
+                                                accountId = "acc-adi",
+                                                accountCategory = "CUSTOMER",
+                                                type = "CUSTOMER_CREDIT",
+                                                signedDeltaPaise = 62200L,
+                                                amountPaise = 62200L,
+                                                transactionDateMs = 1000L,
+                                                description = "Opening Balance",
+                                                serverRevision = 2L,
+                                                createdAtMs = 1000L,
+                                                updatedAtMs = 1000L
+                                            )
+                                        ),
+                                        totals = desktopTotals
+                                    )
+                                )
+                            )
+                        }
+                    }
+                    "/api/v1/sync/ack" -> {
+                        val ack = moshi.adapter(SyncAckRequestDto::class.java).fromJson(request.body.readUtf8())!!
+                        recordedAcks.add(ack)
+                        MockResponse().setResponseCode(200).setBody(ackOkJson(ack.cursor))
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val (server, baseUrl, _) = startTlsServer(heldCert, dispatcher)
+        try {
+            // Simulate previously paired Moto G85 5G stuck at cursor #2 with empty local store (missed adi / ₹622)
+            val store = ContractFakeSyncStore(
+                SyncStateMetaEntity(syncMode = SyncMode.SHARED_ACTIVE, desktopDeviceId = desktopId, lastSyncCursor = 2L)
+            )
+            val vault = InMemoryCredentialVault(
+                "moto-g85-5g",
+                PairedCredentials("moto-g85-5g", desktopId, "Windows Counter PC", baseUrl, "tok", pin)
+            )
+            val coordinator = SyncCoordinator(store = store, vault = vault, allowLoopbackForTests = true)
+
+            val outcome = coordinator.syncNow()
+            assertTrue("Expected Success, got $outcome", outcome is SyncRunOutcome.Success)
+            // First tried sinceCursor=2, detected totals mismatch (0 vs 62200), auto-pulled sinceCursor=0&limit=500!
+            assertEquals(2, requestedSyncPaths.size)
+            assertTrue(requestedSyncPaths[0].contains("sinceCursor=2"))
+            assertTrue(requestedSyncPaths[1].contains("sinceCursor=0") && requestedSyncPaths[1].contains("limit=500"))
+            assertEquals("adi", store.accounts["acc-adi"]?.name)
+            assertEquals(62200L, store.totalCustomerReceivablesPaise())
+            assertEquals(desktopTotals, store.computeLocalSyncTotals())
+            assertNull(store.getMeta().lastError)
+            assertEquals(1, recordedAcks.size)
+            assertEquals("OK", recordedAcks[0].status)
+            assertEquals(2L, recordedAcks[0].cursor)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // Deterministic In-Memory SyncStore for contract testing
     // -----------------------------------------------------------------------
 
@@ -1225,6 +1351,15 @@ class WindowsSyncContractUnitTest {
             auditLogs = auditLogs.toList()
         )
         override suspend fun verifyAllLocalAccountBalances(): List<String> = emptyList()
+        override suspend fun computeLocalSyncTotals(): SyncTotalsDto = SyncTotalsDto(
+            customerReceivablePaise = totalCustomerReceivablesPaise(),
+            supplierPayablePaise = accounts.values
+                .filter { it.category == AccountCategory.SUPPLIER && it.isActive && it.balancePaise > 0L }
+                .sumOf { it.balancePaise },
+            accountCount = accounts.size,
+            transactionCount = transactions.size,
+            invoiceCount = invoices.size
+        )
         override suspend fun recordAuditLog(log: AuditLogEntity) { auditLogs.add(log) }
     }
 }
