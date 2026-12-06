@@ -134,7 +134,7 @@ fun HappyPharmacyApp(
 
     val syncBanner = syncViewModel?.statusBanner?.collectAsStateWithLifecycle()?.value
     LaunchedEffect(syncBanner) {
-        if (syncBanner != null && syncViewModel != null) {
+        if (syncBanner != null) {
             snackbarHostState.showSnackbar(syncBanner)
             syncViewModel.clearBanner()
         }
