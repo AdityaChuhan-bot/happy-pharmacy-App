@@ -101,12 +101,13 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         val graph = AppSyncGraph.getInstance(applicationContext)
-        graph.triggerForegroundSync()
+        graph.onAppForeground()
         registerWifiSyncCallback(graph)
     }
 
     override fun onStop() {
         super.onStop()
+        AppSyncGraph.getInstance(applicationContext).onAppBackground()
         unregisterWifiSyncCallback()
     }
 
@@ -114,7 +115,7 @@ class MainActivity : ComponentActivity() {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                graph.triggerForegroundSync()
+                graph.onWifiAvailable()
             }
         }
         val request = NetworkRequest.Builder()

@@ -46,11 +46,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.compose.runtime.LaunchedEffect
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
 import com.google.zxing.MultiFormatReader
 import com.google.zxing.PlanarYUVLuminanceSource
+import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -58,11 +60,15 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * On-demand CameraX + offline ZXing QR scanner for desktop pairing QR codes.
  * Requests CAMERA runtime permission gracefully and releases camera resources on dispose.
+ *
+ * Pass an incrementing [scanResetKey] whenever a pairing attempt fails so the scanner
+ * immediately unlocks for the next QR scan without leaving the screen.
  */
 @Composable
 fun QrScannerCameraView(
     onQrDecoded: (String) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    scanResetKey: Any? = null
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -127,6 +133,10 @@ fun QrScannerCameraView(
     val executor = remember { Executors.newSingleThreadExecutor() }
     val decodedOnce = remember { AtomicBoolean(false) }
 
+    LaunchedEffect(scanResetKey) {
+        decodedOnce.set(false)
+    }
+
     DisposableEffect(Unit) {
         onDispose {
             executor.shutdown()
@@ -154,7 +164,7 @@ fun QrScannerCameraView(
                     }
                     @Suppress("DEPRECATION")
                     val analysis = ImageAnalysis.Builder()
-                        .setTargetResolution(Size(960, 720))
+                        .setTargetResolution(Size(1280, 720))
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                         .build()
 
@@ -215,21 +225,55 @@ fun QrScannerCameraView(
 private fun decodeQrFromProxy(imageProxy: ImageProxy, reader: MultiFormatReader): String? {
     return try {
         val plane = imageProxy.planes.firstOrNull() ?: return null
+        val width = imageProxy.width
+        val height = imageProxy.height
+        val rowStride = plane.rowStride
+        val pixelStride = plane.pixelStride
         val buffer = plane.buffer
-        val data = ByteArray(buffer.remaining())
-        buffer.get(data)
+        buffer.rewind()
+        val rawLength = buffer.remaining()
+        val rawBytes = ByteArray(rawLength)
+        buffer.get(rawBytes)
+
+        // Pack Y-plane into a tightly packed width*height luminance buffer so devices whose
+        // final Y-plane row omits rowStride padding never fail PlanarYUVLuminanceSource bounds checks.
+        val packed = ByteArray(width * height)
+        if (pixelStride == 1 && rowStride == width && rawLength >= width * height) {
+            System.arraycopy(rawBytes, 0, packed, 0, width * height)
+        } else {
+            for (row in 0 until height) {
+                val srcRowOffset = row * rowStride
+                val dstRowOffset = row * width
+                if (srcRowOffset >= rawLength) break
+                if (pixelStride == 1) {
+                    val copyLen = minOf(width, rawLength - srcRowOffset)
+                    System.arraycopy(rawBytes, srcRowOffset, packed, dstRowOffset, copyLen)
+                } else {
+                    for (col in 0 until width) {
+                        val idx = srcRowOffset + col * pixelStride
+                        if (idx >= rawLength) break
+                        packed[dstRowOffset + col] = rawBytes[idx]
+                    }
+                }
+            }
+        }
+
         val source = PlanarYUVLuminanceSource(
-            data,
-            plane.rowStride,
-            imageProxy.height,
+            packed,
+            width,
+            height,
             0,
             0,
-            imageProxy.width,
-            imageProxy.height,
+            width,
+            height,
             false
         )
-        val bitmap = BinaryBitmap(HybridBinarizer(source))
-        reader.decodeWithState(bitmap).text
+        try {
+            reader.decodeWithState(BinaryBitmap(HybridBinarizer(source))).text
+        } catch (_: Exception) {
+            reader.reset()
+            reader.decodeWithState(BinaryBitmap(GlobalHistogramBinarizer(source))).text
+        }
     } catch (_: Exception) {
         null
     } finally {

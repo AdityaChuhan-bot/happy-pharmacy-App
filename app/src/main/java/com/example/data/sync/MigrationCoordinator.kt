@@ -196,10 +196,12 @@ class MigrationCoordinator(
             throw IOException(err?.message ?: "Migration finalization failed (HTTP ${finalizeResp.code()}).")
         }
 
-        // Verify exact paise balance match independently on Android as well
+        // Verify exact paise balances independently on Android:
+        // Desktop may already hold pre-existing records prior to migration, so afterDesktopTotals
+        // must be >= beforeLocalTotals and confirmed by server report.exactBalanceMatch.
         val exactMatch = report.exactBalanceMatch &&
-            report.beforeLocalTotals.customerReceivablePaise == report.afterDesktopTotals.customerReceivablePaise &&
-            report.beforeLocalTotals.supplierPayablePaise == report.afterDesktopTotals.supplierPayablePaise
+            report.afterDesktopTotals.customerReceivablePaise >= report.beforeLocalTotals.customerReceivablePaise &&
+            report.afterDesktopTotals.supplierPayablePaise >= report.beforeLocalTotals.supplierPayablePaise
 
         report.copy(exactBalanceMatch = exactMatch)
     }
@@ -207,9 +209,16 @@ class MigrationCoordinator(
     /**
      * Explicit final operator confirmation step. Switches Android into `SHARED_ACTIVE` mode
      * and persists the reconciled cursor without deleting any local records.
+     * If desktop already had pre-existing records beyond what Android migrated, starts cursor at `0L`
+     * so the immediate post-migration sync pulls all pre-existing desktop records onto Android.
      */
     suspend fun confirmSwitchToSharedMode(report: MigrationReconciliationReportDto) {
-        store.activateSharedMode(report.newSyncCursor)
+        val desktopHadExtraData =
+            report.afterDesktopTotals.accountCount > report.beforeLocalTotals.accountCount ||
+                report.afterDesktopTotals.transactionCount > report.beforeLocalTotals.transactionCount ||
+                report.afterDesktopTotals.invoiceCount > report.beforeLocalTotals.invoiceCount
+        val activationCursor = if (desktopHadExtraData) 0L else report.newSyncCursor
+        store.activateSharedMode(activationCursor)
         store.recordAuditLog(
             AuditLogEntity(
                 id = UUID.randomUUID().toString(),

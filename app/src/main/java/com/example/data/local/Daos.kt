@@ -148,6 +148,12 @@ interface InvoiceDao {
     @Query("SELECT * FROM invoices WHERE idempotencyKey = :key LIMIT 1")
     suspend fun getByIdempotencyKey(key: String): InvoiceEntity?
 
+    @Query("SELECT * FROM invoices WHERE invoiceNumber = :invoiceNumber LIMIT 1")
+    suspend fun getByInvoiceNumber(invoiceNumber: String): InvoiceEntity?
+
+    @Query("DELETE FROM invoices WHERE id = :invoiceId")
+    suspend fun deleteInvoiceById(invoiceId: String)
+
     @Query("SELECT * FROM invoices ORDER BY createdAtMs ASC")
     suspend fun getAllInvoicesSnapshot(): List<InvoiceEntity>
 
@@ -347,4 +353,7 @@ interface SyncMetaDao {
 
     @Query("UPDATE sync_state_meta SET syncMode = :mode, migrationBatchId = :batchId, migrationCompletedBatches = :completed, migrationTotalBatches = :total WHERE id = 1")
     suspend fun updateMigrationProgress(mode: SyncMode, batchId: String?, completed: Int, total: Int)
+
+    @Query("UPDATE sync_state_meta SET lastSyncCursor = 0 WHERE id = 1")
+    suspend fun resetCursorToZero()
 }

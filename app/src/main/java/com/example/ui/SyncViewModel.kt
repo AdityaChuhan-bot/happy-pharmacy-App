@@ -5,14 +5,18 @@ import android.os.Build
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
 import com.example.data.backup.EncryptedBackupResult
 import com.example.data.local.PendingSyncOpEntity
 import com.example.data.local.SyncConflictEntity
 import com.example.data.local.SyncStateMetaEntity
 import com.example.data.remote.BackupMetadataDto
+import com.example.data.remote.DesktopSseClient
 import com.example.data.remote.MigrationReconciliationReportDto
 import com.example.data.remote.PinEncoding
+import com.example.data.remote.PrivateLanGuard
 import com.example.data.remote.ProbedServerCertificate
+import com.example.data.remote.SseConnectionState
 import com.example.data.repository.KhataRepository
 import com.example.data.security.CredentialVault
 import com.example.data.security.PairedCredentials
@@ -55,7 +59,8 @@ class SyncViewModel(
     private val discovery: DesktopRediscoveryProvider,
     private val syncCoordinator: SyncCoordinator,
     private val migrationCoordinator: MigrationCoordinator,
-    private val repository: KhataRepository
+    private val repository: KhataRepository,
+    private val sseClient: DesktopSseClient? = null
 ) : ViewModel() {
 
     val syncMeta: StateFlow<SyncStateMetaEntity> = syncStore.observeMeta()
@@ -72,6 +77,9 @@ class SyncViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val isSyncing: StateFlow<Boolean> = syncCoordinator.isSyncing
+
+    val sseConnectionState: StateFlow<SseConnectionState> =
+        sseClient?.connectionState ?: MutableStateFlow(SseConnectionState.DISCONNECTED)
 
     private val _pairedCredentials = MutableStateFlow(vault.getPairedCredentials())
     val pairedCredentials: StateFlow<PairedCredentials?> = _pairedCredentials.asStateFlow()
@@ -91,6 +99,9 @@ class SyncViewModel(
     private val _pairingError = MutableStateFlow<String?>(null)
     val pairingError: StateFlow<String?> = _pairingError.asStateFlow()
 
+    private val _scanResetCounter = MutableStateFlow(0)
+    val scanResetCounter: StateFlow<Int> = _scanResetCounter.asStateFlow()
+
     private val _justPaired = MutableStateFlow<PairingOutcome.Paired?>(null)
     val justPaired: StateFlow<PairingOutcome.Paired?> = _justPaired.asStateFlow()
 
@@ -105,6 +116,9 @@ class SyncViewModel(
 
     private val deviceDisplayName: String
         get() = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android Pharmacy Device" }
+
+    private val appVersionName: String
+        get() = BuildConfig.VERSION_NAME.ifBlank { "1.0" }
 
     fun clearBanner() {
         _statusBanner.value = null
@@ -161,7 +175,8 @@ class SyncViewModel(
             _pairingError.value = null
             _probedCertificate.value = null
             runCatching {
-                syncCoordinator.probeManualServerCertificate(baseUrl)
+                val normalized = PrivateLanGuard.normalizeManualHttpsUrl(baseUrl)
+                syncCoordinator.probeManualServerCertificate(normalized)
             }.onSuccess { cert ->
                 _probedCertificate.value = cert
             }.onFailure { err ->
@@ -175,7 +190,7 @@ class SyncViewModel(
         viewModelScope.launch {
             _pairingBusy.value = true
             _pairingError.value = null
-            when (val res = syncCoordinator.pairWithQrPayload(rawQrJson, deviceDisplayName, "1.0")) {
+            when (val res = syncCoordinator.pairWithQrPayload(rawQrJson, deviceDisplayName, appVersionName)) {
                 is PairingOutcome.Paired -> {
                     _pairedCredentials.value = res.credentials
                     _justPaired.value = res
@@ -183,6 +198,7 @@ class SyncViewModel(
                 }
                 is PairingOutcome.Failed -> {
                     _pairingError.value = res.message
+                    _scanResetCounter.value += 1
                 }
             }
             _pairingBusy.value = false
@@ -199,7 +215,7 @@ class SyncViewModel(
                     verifiedPinSha256 = verifiedPinSha256,
                     pairingCode = pairingCode,
                     deviceName = deviceDisplayName,
-                    appVersion = "1.0"
+                    appVersion = appVersionName
                 )
             ) {
                 is PairingOutcome.Paired -> {
@@ -217,10 +233,57 @@ class SyncViewModel(
 
     fun activateSharedModeDirectly(initialCursor: Long = 0L, onDone: () -> Unit = {}) {
         viewModelScope.launch {
-            syncCoordinator.activateSharedModeWithoutMigration(initialCursor)
-            syncCoordinator.syncNow()
-            _statusBanner.value = "Connected to shared desktop database"
+            // Always start initial pull at cursor 0 (or server-recommended 0) so existing desktop records load
+            syncCoordinator.activateSharedModeWithoutMigration(initialCursor.coerceAtLeast(0L))
+            val outcome = syncCoordinator.syncNow()
+            sseClient?.start()
+            _pairedCredentials.value = vault.getPairedCredentials()
+            _statusBanner.value = when (outcome) {
+                is SyncRunOutcome.Success -> "Connected and synced with desktop (cursor #${outcome.newCursor})"
+                is SyncRunOutcome.RetryableFailure -> "Shared mode enabled; sync will retry: ${outcome.message}"
+                is SyncRunOutcome.CertificateChanged -> outcome.message
+                is SyncRunOutcome.TokenRevoked -> outcome.message
+                is SyncRunOutcome.ConflictDetected -> "Connected with ${outcome.conflictCount} conflict(s) to review"
+                is SyncRunOutcome.Skipped -> "Connected to shared desktop database"
+            }
             onDone()
+        }
+    }
+
+    fun triggerFullResync() {
+        viewModelScope.launch {
+            val outcome = syncCoordinator.resetCursorAndFullResync()
+            sseClient?.reconnectNow()
+            _pairedCredentials.value = vault.getPairedCredentials()
+            _statusBanner.value = when (outcome) {
+                is SyncRunOutcome.Success -> "Full re-sync complete (cursor #${outcome.newCursor})"
+                is SyncRunOutcome.RetryableFailure -> "Full re-sync failed: ${outcome.message}"
+                is SyncRunOutcome.CertificateChanged -> outcome.message
+                is SyncRunOutcome.TokenRevoked -> outcome.message
+                is SyncRunOutcome.ConflictDetected -> "Full re-sync completed with ${outcome.conflictCount} conflict(s)"
+                is SyncRunOutcome.Skipped -> outcome.reason
+            }
+        }
+    }
+
+    fun updateDesktopAddress(newAddress: String, onDone: (Boolean) -> Unit = {}) {
+        viewModelScope.launch {
+            syncCoordinator.updateDesktopBaseUrl(newAddress)
+                .onSuccess { normalized ->
+                    _pairedCredentials.value = vault.getPairedCredentials()
+                    sseClient?.reconnectNow()
+                    val outcome = syncCoordinator.syncNow()
+                    _statusBanner.value = when (outcome) {
+                        is SyncRunOutcome.Success -> "Desktop address updated to $normalized and synced"
+                        is SyncRunOutcome.RetryableFailure -> "Desktop address updated to $normalized; sync error: ${outcome.message}"
+                        else -> "Desktop address updated to $normalized"
+                    }
+                    onDone(true)
+                }
+                .onFailure { err ->
+                    _statusBanner.value = err.message ?: "Unable to verify desktop at that IP address"
+                    onDone(false)
+                }
         }
     }
 
@@ -229,6 +292,7 @@ class SyncViewModel(
             syncCoordinator.rotateDeviceToken()
                 .onSuccess {
                     _pairedCredentials.value = vault.getPairedCredentials()
+                    sseClient?.reconnectNow()
                     _statusBanner.value = "Device security token rotated"
                 }
                 .onFailure { err ->
@@ -239,6 +303,7 @@ class SyncViewModel(
 
     fun unpairDesktop(onDone: () -> Unit = {}) {
         viewModelScope.launch {
+            sseClient?.stop()
             syncCoordinator.unpairDevice()
                 .onSuccess {
                     _pairedCredentials.value = null
@@ -417,6 +482,7 @@ class SyncViewModel(
                 )
                 _statusBanner.value = "Switched to shared desktop database cleanly"
                 syncCoordinator.syncNow()
+                sseClient?.start()
                 onDone()
             }.onFailure { err ->
                 _migrationState.value = _migrationState.value.copy(
@@ -446,7 +512,8 @@ class SyncViewModel(
                         discovery = graph.discoveryManager,
                         syncCoordinator = graph.syncCoordinator,
                         migrationCoordinator = graph.migrationCoordinator,
-                        repository = graph.repository
+                        repository = graph.repository,
+                        sseClient = graph.sseClient
                     ) as T
                 }
             }

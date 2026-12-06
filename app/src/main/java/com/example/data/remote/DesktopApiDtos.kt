@@ -63,10 +63,11 @@ data class HealthResponseDto(
     val service: String,
     val apiVersion: Int,
     val desktopId: String,
-    val desktopName: String,
+    val desktopName: String = "Happy Pharmacy Desktop",
     val certPinSha256: String,
     val nextCertPinSha256: String? = null,
-    val serverTimeMs: Long
+    val serverTimeMs: Long = 0L,
+    val latest_cursor: Long? = null
 )
 
 @JsonClass(generateAdapter = true)
@@ -85,7 +86,9 @@ data class PairClaimResponseDto(
     val desktopName: String,
     val certPinSha256: String,
     val nextCertPinSha256: String? = null,
-    val currentCursor: Long
+    val currentCursor: Long,
+    val initialSyncRequired: Boolean = true,
+    val recommendedSinceCursor: Long = 0L
 )
 
 @JsonClass(generateAdapter = true)
@@ -108,9 +111,13 @@ data class RevokeDeviceResponseDto(
 data class PairedDeviceDto(
     val androidDeviceId: String,
     val deviceName: String,
-    val appVersion: String,
-    val pairedAtMs: Long,
-    val lastSeenAtMs: Long
+    val appVersion: String? = "",
+    val pairedAtMs: Long = 0L,
+    val lastSeenAtMs: Long? = null,
+    val connectionMode: String? = null,
+    val lastAckedCursor: Long? = null,
+    val pendingChanges: Long? = null,
+    val lastError: String? = null
 )
 
 @JsonClass(generateAdapter = true)
@@ -127,10 +134,10 @@ data class AccountDto(
     val id: String,
     val category: String,
     val name: String,
-    val phone: String = "",
-    val address: String = "",
-    val gstin: String = "",
-    val notes: String = "",
+    val phone: String? = "",
+    val address: String? = "",
+    val gstin: String? = "",
+    val notes: String? = "",
     val balancePaise: Long = 0L,
     val isActive: Boolean = true,
     val recordVersion: Int = 1,
@@ -182,15 +189,15 @@ data class AccountMutationResponseDto(
 @JsonClass(generateAdapter = true)
 data class LedgerTransactionDto(
     val id: String,
-    val idempotencyKey: String,
+    val idempotencyKey: String? = null,
     val accountId: String,
     val accountCategory: String,
     val type: String,
     val signedDeltaPaise: Long,
     val amountPaise: Long,
     val transactionDateMs: Long,
-    val description: String = "",
-    val paymentMethod: String = "CASH",
+    val description: String? = "",
+    val paymentMethod: String? = "CASH",
     val invoiceId: String? = null,
     val invoiceNumber: String? = null,
     val reversesTransactionId: String? = null,
@@ -257,10 +264,10 @@ data class InvoiceItemDto(
     val invoiceId: String,
     val serialNo: Int,
     val productName: String,
-    val packSize: String = "",
-    val hsnCode: String = "",
-    val batchNo: String = "",
-    val expiryText: String = "",
+    val packSize: String? = "",
+    val hsnCode: String? = "",
+    val batchNo: String? = "",
+    val expiryText: String? = "",
     val quantity: Int,
     val mrpPaise: Long,
     val discountBps: Int,
@@ -277,18 +284,18 @@ data class InvoiceItemDto(
 @JsonClass(generateAdapter = true)
 data class InvoiceDto(
     val id: String,
-    val idempotencyKey: String = "",
+    val idempotencyKey: String? = null,
     val invoiceNumber: String,
     val provisionalNumber: String? = null,
-    val status: String = "FINAL",
+    val status: String? = "FINAL",
     val isProvisional: Boolean = false,
     val invoiceDateMs: Long,
     val customerAccountId: String? = null,
     val patientName: String,
-    val patientAddress: String = "",
-    val patientPhone: String = "",
-    val doctorName: String = "",
-    val doctorRegNo: String = "",
+    val patientAddress: String? = "",
+    val patientPhone: String? = "",
+    val doctorName: String? = "",
+    val doctorRegNo: String? = "",
     val subTotalPaise: Long,
     val discountTotalPaise: Long,
     val taxableTotalPaise: Long,
@@ -296,8 +303,8 @@ data class InvoiceDto(
     val cgstTotalPaise: Long,
     val roundOffPaise: Long,
     val grandTotalPaise: Long,
-    val amountInWords: String,
-    val remark: String = "",
+    val amountInWords: String? = "",
+    val remark: String? = "",
     val postedToLedger: Boolean = false,
     val ledgerTransactionId: String? = null,
     val cancelledAtMs: Long? = null,
@@ -382,26 +389,26 @@ data class CancelInvoiceResponseDto(
 
 @JsonClass(generateAdapter = true)
 data class BusinessSettingsDto(
-    val businessName: String,
-    val addressLine1: String,
-    val addressLine2: String,
-    val phone: String,
-    val gstin: String,
-    val drugLicenceNo: String,
-    val invoicePrefix: String,
-    val nextInvoiceSequence: Long,
-    val invoiceSequencePadding: Int,
-    val defaultSgstBps: Int,
-    val defaultCgstBps: Int,
-    val upiId: String,
-    val upiPayeeName: String,
-    val showPaymentQr: Boolean,
-    val dynamicQrAmount: Boolean,
-    val termsText: String,
-    val footerGreeting: String,
+    val businessName: String = "Happy Pharmacy",
+    val addressLine1: String? = "",
+    val addressLine2: String? = "",
+    val phone: String? = "",
+    val gstin: String? = "",
+    val drugLicenceNo: String? = "",
+    val invoicePrefix: String? = "HP",
+    val nextInvoiceSequence: Long = 1L,
+    val invoiceSequencePadding: Int = 4,
+    val defaultSgstBps: Int = 600,
+    val defaultCgstBps: Int = 600,
+    val upiId: String? = "",
+    val upiPayeeName: String? = "",
+    val showPaymentQr: Boolean = true,
+    val dynamicQrAmount: Boolean = true,
+    val termsText: String? = "",
+    val footerGreeting: String? = "",
     val recordVersion: Int = 1,
     val serverRevision: Long = 0L,
-    val updatedAtMs: Long
+    val updatedAtMs: Long = 0L
 )
 
 @JsonClass(generateAdapter = true)
@@ -432,7 +439,7 @@ data class AuditLogDto(
     val action: String,
     val entityType: String,
     val entityId: String,
-    val summary: String,
+    val summary: String? = "",
     val beforeJson: String? = null,
     val afterJson: String? = null,
     val serverRevision: Long = 0L,
@@ -440,15 +447,45 @@ data class AuditLogDto(
 )
 
 @JsonClass(generateAdapter = true)
+data class SyncTotalsDto(
+    val customerReceivablePaise: Long = 0L,
+    val supplierPayablePaise: Long = 0L,
+    val accountCount: Int = 0,
+    val transactionCount: Int = 0,
+    val invoiceCount: Int = 0
+)
+
+@JsonClass(generateAdapter = true)
 data class SyncChangesResponseDto(
     val fromCursor: Long,
     val nextCursor: Long,
+    val serverLatestCursor: Long? = null,
     val hasMore: Boolean = false,
+    val isFullSnapshot: Boolean = false,
+    val requiresFullResync: Boolean = false,
     val accounts: List<AccountDto> = emptyList(),
     val transactions: List<LedgerTransactionDto> = emptyList(),
     val invoices: List<InvoiceWithItemsDto> = emptyList(),
     val settings: BusinessSettingsDto? = null,
-    val auditLogs: List<AuditLogDto> = emptyList()
+    val auditLogs: List<AuditLogDto> = emptyList(),
+    val totals: SyncTotalsDto? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class SyncAckRequestDto(
+    val status: String,
+    val cursor: Long,
+    val errorMessage: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class SyncAckResponseDto(
+    val acknowledged: Boolean = true,
+    val status: String? = null,
+    val ackedCursor: Long = 0L,
+    val latestCursor: Long = 0L,
+    val pendingChanges: Long = 0L,
+    val serverTimeMs: Long = 0L
 )
 
 @JsonClass(generateAdapter = true)
@@ -456,9 +493,9 @@ data class BackupMetadataDto(
     val id: String,
     val fileName: String,
     val recordCount: Int,
-    val checksumSha256: String,
+    val checksumSha256: String? = "",
     val createdAtMs: Long,
-    val note: String = ""
+    val note: String? = ""
 )
 
 @JsonClass(generateAdapter = true)

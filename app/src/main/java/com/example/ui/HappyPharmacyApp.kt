@@ -156,6 +156,8 @@ fun HappyPharmacyApp(
     val syncMeta = syncViewModel?.syncMeta?.collectAsStateWithLifecycle()?.value
     val pairedCredentials = syncViewModel?.pairedCredentials?.collectAsStateWithLifecycle()?.value
     val isSyncing = syncViewModel?.isSyncing?.collectAsStateWithLifecycle()?.value ?: false
+    val sseState = syncViewModel?.sseConnectionState?.collectAsStateWithLifecycle()?.value
+        ?: com.example.data.remote.SseConnectionState.DISCONNECTED
     val pendingCount = syncViewModel?.pendingCount?.collectAsStateWithLifecycle()?.value ?: 0
     val pendingOps = syncViewModel?.pendingOps?.collectAsStateWithLifecycle()?.value ?: emptyList()
     val openConflicts = syncViewModel?.openConflicts?.collectAsStateWithLifecycle()?.value ?: emptyList()
@@ -274,7 +276,8 @@ fun HappyPharmacyApp(
                                         isSyncing = isSyncing,
                                         pendingCount = pendingCount,
                                         conflictCount = openConflicts.size,
-                                        onClick = { navController.navigate(KhataRoutes.SYNC_HUB) }
+                                        onClick = { navController.navigate(KhataRoutes.SYNC_HUB) },
+                                        sseState = sseState
                                     )
                                 }
                             } else null
@@ -439,7 +442,11 @@ fun HappyPharmacyApp(
                                 onRefreshDesktopBackups = { syncViewModel.refreshDesktopBackups() },
                                 onTriggerDesktopBackup = { syncViewModel.triggerDesktopBackup() },
                                 onUnpair = { syncViewModel.unpairDesktop() },
-                                onBack = { navController.popBackStack() }
+                                onBack = { navController.popBackStack() },
+                                sseState = sseState,
+                                onActivateSharedNow = { syncViewModel.activateSharedModeDirectly(0L) },
+                                onFullResync = { syncViewModel.triggerFullResync() },
+                                onUpdateDesktopIp = { newIp -> syncViewModel.updateDesktopAddress(newIp) }
                             )
                         }
                     }
@@ -452,6 +459,7 @@ fun HappyPharmacyApp(
                             val busy by syncViewModel.pairingBusy.collectAsStateWithLifecycle()
                             val err by syncViewModel.pairingError.collectAsStateWithLifecycle()
                             val justPaired by syncViewModel.justPaired.collectAsStateWithLifecycle()
+                            val scanResetKey by syncViewModel.scanResetCounter.collectAsStateWithLifecycle()
                             DesktopPairingScreen(
                                 discoveredDesktops = discovered,
                                 isDiscovering = isDiscovering,
@@ -477,7 +485,8 @@ fun HappyPharmacyApp(
                                         navController.popBackStack()
                                     }
                                 },
-                                onBack = { navController.popBackStack() }
+                                onBack = { navController.popBackStack() },
+                                scanResetKey = scanResetKey
                             )
                         }
                     }

@@ -20,6 +20,7 @@ import com.example.data.remote.PrivateLanGuard
 import com.example.data.remote.ProbedServerCertificate
 import com.example.data.remote.ReverseTransactionRequestDto
 import com.example.data.remote.RevokeDeviceRequestDto
+import com.example.data.remote.SyncAckRequestDto
 import com.example.data.remote.TriggerBackupRequestDto
 import com.example.data.remote.UpdateAccountRequestDto
 import com.example.data.remote.UpdateSettingsRequestDto
@@ -31,6 +32,8 @@ import com.example.domain.model.PendingSyncStatus
 import com.example.domain.model.SyncMode
 import com.example.domain.model.SyncOpAction
 import com.example.domain.model.SyncOpEntityType
+import com.squareup.moshi.JsonDataException
+import com.squareup.moshi.JsonEncodingException
 import com.squareup.moshi.Moshi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -41,7 +44,10 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import retrofit2.Response
 import java.io.IOException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
 import java.util.UUID
+import javax.net.ssl.SSLHandshakeException
 import kotlin.math.min
 
 interface SyncScheduler {
@@ -64,7 +70,12 @@ sealed class SyncRunOutcome {
 }
 
 sealed class PairingOutcome {
-    data class Paired(val credentials: PairedCredentials, val initialCursor: Long) : PairingOutcome()
+    data class Paired(
+        val credentials: PairedCredentials,
+        val initialCursor: Long,
+        val initialSyncRequired: Boolean = true,
+        val recommendedSinceCursor: Long = 0L
+    ) : PairingOutcome()
     data class Failed(val code: String, val message: String) : PairingOutcome()
 }
 
@@ -139,7 +150,15 @@ class SyncCoordinator(
             if (outcome is PairingOutcome.Failed) {
                 lastError = outcome
                 // Do not retry other URLs if desktop explicitly rejected the pairing code
-                if (outcome.code in setOf("PAIRING_CODE_EXPIRED", "PAIRING_CODE_USED", "RATE_LIMITED", "VALIDATION_ERROR")) {
+                if (outcome.code in setOf(
+                        "PAIRING_CODE_EXPIRED",
+                        "PAIRING_CODE_USED",
+                        "RATE_LIMITED",
+                        "VALIDATION_ERROR",
+                        "UNAUTHORIZED",
+                        "HTTP_401"
+                    )
+                ) {
                     return@withContext outcome
                 }
             }
@@ -162,13 +181,13 @@ class SyncCoordinator(
         if (cleanCode.length != 6 || !cleanCode.all(Char::isDigit)) {
             return@withContext PairingOutcome.Failed("VALIDATION_ERROR", "Enter the 6-digit pairing code shown on desktop.")
         }
-        try {
-            PrivateLanGuard.validateLocalHttpsUrl(baseUrl, allowLoopbackForTests)
+        val normalizedUrl = try {
+            PrivateLanGuard.normalizeManualHttpsUrl(baseUrl, allowLoopback = allowLoopbackForTests)
         } catch (e: Exception) {
             return@withContext PairingOutcome.Failed("UNSAFE_URL", e.message ?: "Local HTTPS URL required.")
         }
         claimPairing(
-            baseUrl = baseUrl.trim(),
+            baseUrl = normalizedUrl,
             pinnedSpkiSha256 = verifiedPinSha256,
             pairingCode = cleanCode,
             deviceName = deviceName,
@@ -225,18 +244,25 @@ class SyncCoordinator(
                         tokenRevoked = false
                     )
                 )
-                PairingOutcome.Paired(creds, body.currentCursor)
+                PairingOutcome.Paired(
+                    credentials = creds,
+                    initialCursor = body.currentCursor,
+                    initialSyncRequired = body.initialSyncRequired,
+                    recommendedSinceCursor = body.recommendedSinceCursor.coerceAtLeast(0L)
+                )
             } else {
                 val apiError = parseError(response)
                 val code = apiError?.code ?: when (response.code()) {
+                    401 -> "UNAUTHORIZED"
                     409 -> "PAIRING_CODE_USED"
                     410 -> "PAIRING_CODE_EXPIRED"
                     429 -> "RATE_LIMITED"
                     else -> "HTTP_${response.code()}"
                 }
                 val message = apiError?.message ?: when (response.code()) {
+                    401 -> "Pairing code rejected by desktop. Generate a fresh pairing code and retry."
                     409 -> "This pairing code was already used. Generate a fresh code on desktop."
-                    410 -> "This pairing code has expired (120s limit). Generate a new code on desktop."
+                    410 -> "This pairing code has expired. Generate a new code on desktop."
                     429 -> "Too many failed pairing attempts. Wait 5 minutes before trying again."
                     else -> "Pairing failed (HTTP ${response.code()})."
                 }
@@ -244,13 +270,100 @@ class SyncCoordinator(
             }
         } catch (e: CertificatePinMismatchException) {
             PairingOutcome.Failed("CERT_PIN_MISMATCH", e.message ?: "Desktop certificate mismatch.")
+        } catch (e: SocketTimeoutException) {
+            PairingOutcome.Failed(
+                "TIMEOUT",
+                "Desktop connection timed out. Check Wi-Fi and Windows Firewall for port 8443."
+            )
+        } catch (e: ConnectException) {
+            PairingOutcome.Failed(
+                "UNREACHABLE",
+                "Could not reach desktop at $baseUrl. Confirm both devices are on the same Wi-Fi."
+            )
+        } catch (e: SSLHandshakeException) {
+            PairingOutcome.Failed(
+                "TLS_ERROR",
+                e.message ?: "Secure TLS handshake with desktop failed. Verify date/time on phone and PC."
+            )
         } catch (e: Exception) {
             PairingOutcome.Failed("NETWORK_ERROR", e.message ?: "Unable to connect to desktop over local Wi-Fi.")
         }
     }
 
+    /**
+     * Activates Shared Desktop Mode. Always defaults [initialCursor] to `0L` so initial sync
+     * fetches the full authoritative snapshot of pre-existing desktop customers, suppliers,
+     * ledger transactions, invoices, and settings.
+     */
     suspend fun activateSharedModeWithoutMigration(initialCursor: Long = 0L) {
-        store.activateSharedMode(initialCursor)
+        store.activateSharedMode(initialCursor.coerceAtLeast(0L))
+    }
+
+    /**
+     * Updates the paired desktop LAN IP / HTTPS URL without re-pairing (for Wi-Fi DHCP IP changes).
+     * Verifies the pinned SPKI certificate and matching `desktopId` via `GET /api/v1/health`
+     * before persisting the new URL.
+     */
+    suspend fun updateDesktopBaseUrl(rawInput: String): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val creds = vault.getPairedCredentials()
+                ?: throw IllegalStateException("Desktop is not paired yet.")
+            val normalizedUrl = PrivateLanGuard.normalizeManualHttpsUrl(
+                rawInput = rawInput,
+                allowLoopback = allowLoopbackForTests
+            )
+            val pinsToTry = creds.allowedPins()
+            var verifiedHealth: com.example.data.remote.HealthResponseDto? = null
+            var lastFailure: Throwable? = null
+            for (pin in pinsToTry) {
+                try {
+                    val probeApi = ephemeralApiFactory(normalizedUrl, pin)
+                    val resp = probeApi.getHealth()
+                    val body = resp.body()
+                    if (resp.isSuccessful && body != null) {
+                        verifiedHealth = body
+                        break
+                    } else {
+                        lastFailure = IOException("Desktop health check returned HTTP ${resp.code()}.")
+                    }
+                } catch (e: Throwable) {
+                    lastFailure = e
+                }
+            }
+            val health = verifiedHealth
+                ?: throw (lastFailure ?: IOException("Unable to verify desktop at $normalizedUrl."))
+            if (health.desktopId != creds.desktopDeviceId) {
+                throw IOException(
+                    "The server at $normalizedUrl is a different desktop (${health.desktopName}). " +
+                        "Unpair first if you want to switch computers."
+                )
+            }
+            vault.updateBaseUrl(normalizedUrl)
+            store.updateBaseUrl(normalizedUrl)
+            store.setLastError(null)
+            normalizedUrl
+        }
+    }
+
+    /**
+     * Resets the local delta cursor to 0 and immediately performs a full authoritative snapshot sync
+     * (used on `sync:reset` SSE events or manual operator "Full Re-Sync").
+     */
+    suspend fun resetCursorAndFullResync(): SyncRunOutcome {
+        syncMutex.withLock {
+            store.resetCursorForFullResync()
+        }
+        return syncNow()
+    }
+
+    suspend fun handleRemoteRevocation(reason: String) {
+        store.setTokenRevoked(true, reason)
+        scheduler.cancelBackgroundSync()
+    }
+
+    suspend fun handleCertificateMismatch(message: String) {
+        store.setCertificateAlert(message)
+        scheduler.cancelBackgroundSync()
     }
 
     suspend fun rotateDeviceToken(): Result<Unit> = withContext(Dispatchers.IO) {
@@ -337,6 +450,16 @@ class SyncCoordinator(
             store.setCertificateAlert(msg)
             scheduler.cancelBackgroundSync()
             SyncRunOutcome.CertificateChanged(msg)
+        } catch (jsonErr: JsonDataException) {
+            val msg = "Sync data format error: ${jsonErr.message ?: "Unexpected server payload"}"
+            store.setLastError(msg)
+            reportSyncErrorBestEffort(store.getMeta().lastSyncCursor, msg)
+            SyncRunOutcome.RetryableFailure(msg)
+        } catch (jsonErr: JsonEncodingException) {
+            val msg = "Sync JSON error: ${jsonErr.message ?: "Malformed server response"}"
+            store.setLastError(msg)
+            reportSyncErrorBestEffort(store.getMeta().lastSyncCursor, msg)
+            SyncRunOutcome.RetryableFailure(msg)
         } catch (ioErr: IOException) {
             // If desktop LAN IP changed after router/PC restart, attempt automatic mDNS failover once
             if (allowFailoverRetry && rediscoveryProvider != null) {
@@ -351,7 +474,11 @@ class SyncCoordinator(
                     return@withContext executeSyncCycleWithIpFailover(refreshedCreds, allowFailoverRetry = false)
                 }
             }
-            val msg = ioErr.message ?: "Desktop unreachable on local Wi-Fi. Will retry automatically."
+            val msg = when (ioErr) {
+                is SocketTimeoutException -> "Desktop connection timed out on Wi-Fi. Will retry automatically."
+                is ConnectException -> "Desktop unreachable at ${creds.baseUrl}. Check Wi-Fi or update Desktop IP."
+                else -> ioErr.message ?: "Desktop unreachable on local Wi-Fi. Will retry automatically."
+            }
             store.setLastError(msg)
             scheduler.scheduleBackgroundRetry()
             SyncRunOutcome.RetryableFailure(msg)
@@ -465,7 +592,7 @@ class SyncCoordinator(
             SyncOpEntityType.ACCOUNT to SyncOpAction.UPDATE -> {
                 val req = moshi.adapter(UpdateAccountRequestDto::class.java).fromJson(op.payloadJson)
                     ?: return OpDispatchResult.NonRetryableDrop
-                val resp = apiService.updateAccount(op.entityId, op.idempotencyKey, req)
+                val resp = apiService.updateAccount(op.entityId, op.idempotencyKey, req, req.expectedVersion)
                 if (resp.code() == 409) {
                     val errText = resp.errorBody()?.string()
                     stageAccountConflict(op, req, errText)
@@ -549,7 +676,7 @@ class SyncCoordinator(
             SyncOpEntityType.SETTINGS to SyncOpAction.UPDATE -> {
                 val req = moshi.adapter(UpdateSettingsRequestDto::class.java).fromJson(op.payloadJson)
                     ?: return OpDispatchResult.NonRetryableDrop
-                val resp = apiService.updateSettings(op.idempotencyKey, req)
+                val resp = apiService.updateSettings(op.idempotencyKey, req, req.expectedVersion)
                 if (resp.code() == 409) {
                     val errText = resp.errorBody()?.string()
                     stageSettingsConflict(op, req, errText)
@@ -578,7 +705,9 @@ class SyncCoordinator(
         } else {
             "{}"
         }
+        val serverRecordVersion = ((serverRecordAny as? Map<*, *>)?.get("recordVersion") as? Number)?.toInt()
         val serverVer = (parsedError?.details?.get("currentVersion") as? Number)?.toInt()
+            ?: serverRecordVersion
             ?: (localReq.expectedVersion + 1)
 
         store.markAccountConflict(op.entityId)
@@ -610,7 +739,9 @@ class SyncCoordinator(
         } else {
             "{}"
         }
+        val serverRecordVersion = ((serverRecordAny as? Map<*, *>)?.get("recordVersion") as? Number)?.toInt()
         val serverVer = (parsedError?.details?.get("currentVersion") as? Number)?.toInt()
+            ?: serverRecordVersion
             ?: (localReq.expectedVersion + 1)
 
         store.upsertConflict(
@@ -630,12 +761,20 @@ class SyncCoordinator(
     }
 
     private suspend fun pullIncrementalChanges(): Triple<Int, Long, SyncRunOutcome?> {
-        var cursor = store.getMeta().lastSyncCursor
+        var cursor = store.getMeta().lastSyncCursor.coerceAtLeast(0L)
         var pages = 0
         var hasMore = true
-        while (hasMore && pages < 50) {
-            val resp = apiService.getSyncChanges(sinceCursor = cursor, limit = 200)
-            if (resp.code() == 401) {
+        var retriedFullResync = false
+        var shouldSendFinalAck = false
+
+        while (hasMore && pages < 100) {
+            val pageLimit = if (cursor == 0L) 500 else 200
+            val resp = apiService.getSyncChanges(
+                sinceCursor = cursor,
+                limit = pageLimit,
+                ackCursor = cursor.takeIf { it > 0L }
+            )
+            if (resp.code() == 401 || resp.code() == 403) {
                 val msg = "Device authentication revoked on desktop. Please re-pair."
                 store.setTokenRevoked(true, msg)
                 scheduler.cancelBackgroundSync()
@@ -648,13 +787,101 @@ class SyncCoordinator(
                 return Triple(pages, cursor, SyncRunOutcome.RetryableFailure(msg))
             }
             val body = resp.body()!!
-            store.applyDeltaChanges(body)
-            cursor = maxOf(cursor, body.nextCursor)
+
+            // Server signalled cursor out of range / compacted / reset -> reset to 0 and pull full snapshot
+            if (body.requiresFullResync && cursor > 0L && !retriedFullResync) {
+                store.resetCursorForFullResync()
+                cursor = 0L
+                retriedFullResync = true
+                continue
+            }
+
+            // Strict commit-before-ack: write all entities + cursor inside one atomic Room transaction FIRST
+            try {
+                store.applyDeltaChanges(body)
+            } catch (missingParent: MissingParentAccountException) {
+                if (cursor > 0L && !retriedFullResync) {
+                    store.resetCursorForFullResync()
+                    cursor = 0L
+                    retriedFullResync = true
+                    continue
+                }
+                val msg = missingParent.message ?: "Missing parent account during sync."
+                store.setLastError(msg)
+                reportSyncErrorBestEffort(body.nextCursor, msg)
+                scheduler.scheduleBackgroundRetry()
+                return Triple(pages, cursor, SyncRunOutcome.RetryableFailure(msg))
+            } catch (commitErr: Throwable) {
+                // Local Room commit failed -> DO NOT advance cursor; report ERROR to desktop!
+                val msg = "Local database commit failed: ${commitErr.message ?: commitErr.javaClass.simpleName}"
+                store.setLastError(msg)
+                reportSyncErrorBestEffort(body.nextCursor, msg)
+                scheduler.scheduleBackgroundRetry()
+                return Triple(pages, cursor, SyncRunOutcome.RetryableFailure(msg))
+            }
+
+            val committedCursor = if (body.isFullSnapshot) {
+                body.nextCursor
+            } else {
+                maxOf(cursor, body.nextCursor)
+            }
+            cursor = committedCursor
             hasMore = body.hasMore
             pages++
+            shouldSendFinalAck = true
+
+            // Acknowledge each intermediate page in multi-page pulls so progress survives interruption
+            if (hasMore) {
+                val ackRevoked = sendCommitAck(cursor)
+                if (ackRevoked != null) {
+                    return Triple(pages, cursor, ackRevoked)
+                }
+                shouldSendFinalAck = false
+            }
         }
+
         store.markSynced(cursor, System.currentTimeMillis())
+
+        // Strict commit-before-ack: only acknowledge OK after Room has committed the final cursor
+        if (shouldSendFinalAck) {
+            val ackRevoked = sendCommitAck(cursor)
+            if (ackRevoked != null) {
+                return Triple(pages, cursor, ackRevoked)
+            }
+        }
+
         return Triple(pages, cursor, null)
+    }
+
+    private suspend fun sendCommitAck(committedCursor: Long): SyncRunOutcome.TokenRevoked? {
+        return try {
+            val resp = apiService.acknowledgeSync(
+                SyncAckRequestDto(status = "OK", cursor = committedCursor)
+            )
+            if (resp.code() == 401 || resp.code() == 403) {
+                val msg = "Device authentication revoked on desktop. Please re-pair."
+                store.setTokenRevoked(true, msg)
+                scheduler.cancelBackgroundSync()
+                SyncRunOutcome.TokenRevoked(msg)
+            } else {
+                null
+            }
+        } catch (_: Throwable) {
+            // Local Room state is already durably committed; ackCursor will also be piggybacked on next pull.
+            null
+        }
+    }
+
+    private suspend fun reportSyncErrorBestEffort(attemptedCursor: Long, errorMessage: String) {
+        runCatching {
+            apiService.acknowledgeSync(
+                SyncAckRequestDto(
+                    status = "ERROR",
+                    cursor = attemptedCursor,
+                    errorMessage = errorMessage.take(300)
+                )
+            )
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -773,8 +1000,8 @@ class SyncCoordinator(
         if (resp.isSuccessful && resp.body() != null) return null
         val err = parseError(resp)
         return when (resp.code()) {
-            401 -> OpDispatchResult.TokenRevoked(err?.message ?: "Device token revoked. Please re-pair.")
-            400, 422 -> OpDispatchResult.RetryableError(err?.message ?: "Validation rejected (${resp.code()}).")
+            401, 403 -> OpDispatchResult.TokenRevoked(err?.message ?: "Device token revoked. Please re-pair.")
+            400, 422 -> OpDispatchResult.Conflict(err?.message ?: "Desktop rejected change (HTTP ${resp.code()}).")
             429, in 500..599 -> OpDispatchResult.RetryableError(err?.message ?: "Server busy (${resp.code()}); retrying.")
             else -> OpDispatchResult.RetryableError(err?.message ?: "Sync request failed (HTTP ${resp.code()}).")
         }

@@ -30,6 +30,15 @@ data class LocalMigrationSnapshot(
 )
 
 /**
+ * Thrown during incremental delta application when a transaction references an account ID
+ * that is not yet present locally in Room. Signals [SyncCoordinator] to reset cursor to 0
+ * and recover atomically via a full snapshot pull.
+ */
+class MissingParentAccountException(
+    val accountId: String
+) : IllegalStateException("Parent account '$accountId' missing locally; full resync required.")
+
+/**
  * Persistence contract used by [SyncCoordinator] and [MigrationCoordinator].
  * Implemented by [RoomSyncStore] in production and by an in-memory fake in JVM tests.
  */
@@ -43,6 +52,9 @@ interface SyncStore {
     suspend fun setTokenRevoked(revoked: Boolean, error: String?)
     suspend fun updateBaseUrl(baseUrl: String)
     suspend fun activateSharedMode(cursor: Long)
+    suspend fun resetCursorForFullResync() {
+        saveMeta(getMeta().copy(lastSyncCursor = 0L))
+    }
     suspend fun updateMigrationProgress(mode: SyncMode, batchId: String?, completed: Int, total: Int)
 
     suspend fun getDrainableOpsFifo(): List<PendingSyncOpEntity>
@@ -141,6 +153,11 @@ class RoomSyncStore(private val db: AppDatabase) : SyncStore {
     override suspend fun activateSharedMode(cursor: Long) {
         getMeta()
         db.syncMetaDao().activateSharedMode(SyncMode.SHARED_ACTIVE, cursor)
+    }
+
+    override suspend fun resetCursorForFullResync() {
+        getMeta()
+        db.syncMetaDao().resetCursorToZero()
     }
 
     override suspend fun updateMigrationProgress(
@@ -292,7 +309,9 @@ class RoomSyncStore(private val db: AppDatabase) : SyncStore {
     override suspend fun applyDeltaChanges(changes: SyncChangesResponseDto) {
         db.withTransaction {
             // 1. Apply accounts first (parent FK for ledger_transactions)
+            val serverAccountIds = mutableSetOf<String>()
             for (dto in changes.accounts) {
+                serverAccountIds.add(dto.id)
                 val hasLocalUpdate = db.pendingSyncDao().countForEntity(SyncOpEntityType.ACCOUNT, dto.id) > 0
                 if (!hasLocalUpdate) {
                     db.accountDao().upsert(dto.toEntity())
@@ -302,28 +321,50 @@ class RoomSyncStore(private val db: AppDatabase) : SyncStore {
                 }
             }
 
-            // 2. Apply append-only ledger transactions & recompute affected account balances
+            // 2. Apply append-only ledger transactions & verify parent FK before insert
             val affectedAccountIds = mutableSetOf<String>()
             for (dto in changes.transactions) {
+                val parentExists = serverAccountIds.contains(dto.accountId) ||
+                    db.accountDao().getById(dto.accountId) != null
+                if (!parentExists) {
+                    throw MissingParentAccountException(dto.accountId)
+                }
                 db.ledgerDao().upsert(dto.toEntity())
                 affectedAccountIds.add(dto.accountId)
             }
 
-            // 3. Apply invoices + items
+            // 3. Apply invoices + items safely (handle unique invoiceNumber collision with stale local ID)
             for (invDto in changes.invoices) {
                 val (invEntity, itemEntities) = invDto.toEntities()
+                val existingByNumber = db.invoiceDao().getByInvoiceNumber(invEntity.invoiceNumber)
+                if (existingByNumber != null && existingByNumber.id != invEntity.id) {
+                    db.invoiceDao().deleteInvoiceById(existingByNumber.id)
+                }
                 db.invoiceDao().upsertInvoice(invEntity)
                 db.invoiceDao().deleteItemsForInvoice(invEntity.id)
                 db.invoiceDao().insertAllItems(itemEntities)
             }
 
-            // 4. Reconcile exact account balances for every account touched by delta transactions
+            // 4. Reconcile exact account balances for every touched or snapshot account
             val serverAccountBalances = changes.accounts.associate { it.id to it.balancePaise }
+            val pendingOps = db.pendingSyncDao().getDrainableOpsFifo()
+            val accountsToReconcile = LinkedHashSet<String>().apply {
+                addAll(affectedAccountIds)
+                addAll(serverAccountIds)
+                if (changes.isFullSnapshot) {
+                    addAll(db.accountDao().getAllSnapshot().map { it.id })
+                }
+            }
             val now = System.currentTimeMillis()
-            for (accountId in affectedAccountIds) {
-                val hasPendingTxn = db.pendingSyncDao().getDrainableOpsFifo()
-                    .any { it.entityType == SyncOpEntityType.TRANSACTION || it.entityType == SyncOpEntityType.INVOICE }
-                val targetBalance = if (!hasPendingTxn && serverAccountBalances.containsKey(accountId)) {
+            for (accountId in accountsToReconcile) {
+                val hasPendingLedgerOpForAccount = pendingOps.any { op ->
+                    (op.entityType == SyncOpEntityType.TRANSACTION ||
+                        op.entityType == SyncOpEntityType.INVOICE ||
+                        op.entityType == SyncOpEntityType.REVERSAL ||
+                        op.entityType == SyncOpEntityType.INVOICE_CANCEL) &&
+                        op.payloadJson.contains(accountId)
+                }
+                val targetBalance = if (!hasPendingLedgerOpForAccount && serverAccountBalances.containsKey(accountId)) {
                     serverAccountBalances.getValue(accountId)
                 } else {
                     db.ledgerDao().computeExactAccountBalance(accountId)
@@ -346,9 +387,14 @@ class RoomSyncStore(private val db: AppDatabase) : SyncStore {
 
             // 7. Advance delta cursor atomically inside the same transaction
             val meta = db.syncMetaDao().getMeta() ?: SyncStateMetaEntity()
+            val committedCursor = if (changes.isFullSnapshot) {
+                changes.nextCursor
+            } else {
+                maxOf(meta.lastSyncCursor, changes.nextCursor)
+            }
             db.syncMetaDao().upsert(
                 meta.copy(
-                    lastSyncCursor = maxOf(meta.lastSyncCursor, changes.nextCursor),
+                    lastSyncCursor = committedCursor,
                     lastSyncedAtMs = System.currentTimeMillis(),
                     lastError = null
                 )

@@ -82,6 +82,7 @@ import com.example.data.local.SyncConflictEntity
 import com.example.data.local.SyncStateMetaEntity
 import com.example.data.remote.BackupMetadataDto
 import com.example.data.remote.ProbedServerCertificate
+import com.example.data.remote.SseConnectionState
 import com.example.data.security.PairedCredentials
 import com.example.data.sync.DiscoveredDesktop
 import com.example.data.sync.PairingOutcome
@@ -94,7 +95,7 @@ import com.example.ui.theme.LocalKhataColors
 
 /**
  * Calm, compact sync status pill displayed in the Dashboard header.
- * Gives instant visibility into Local Only, Synced, Syncing, Pending, Offline, or Alert states.
+ * Gives instant visibility into Local Only, Live Sync, Synced, Syncing, Pending, Offline, or Alert states.
  */
 @Composable
 fun SyncStatusPill(
@@ -104,11 +105,13 @@ fun SyncStatusPill(
     pendingCount: Int,
     conflictCount: Int,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    sseState: SseConnectionState = SseConnectionState.DISCONNECTED
 ) {
     val khata = LocalKhataColors.current
     val (label, tint, bg, icon) = when {
-        syncMeta.certificateAlertMessage != null || syncMeta.tokenRevoked ->
+        syncMeta.certificateAlertMessage != null || syncMeta.tokenRevoked ||
+            sseState == SseConnectionState.REVOKED || sseState == SseConnectionState.CERT_ERROR ->
             Quad("Re-Pair Needed", MaterialTheme.colorScheme.error, MaterialTheme.colorScheme.errorContainer, Icons.Default.Warning)
         conflictCount > 0 ->
             Quad("$conflictCount Conflict", khata.warning, khata.warning.copy(alpha = 0.14f), Icons.Default.Warning)
@@ -122,6 +125,8 @@ fun SyncStatusPill(
             Quad("Pending ($pendingCount)", khata.warning, khata.warning.copy(alpha = 0.14f), Icons.Default.Sync)
         syncMeta.lastError != null ->
             Quad("Offline", MaterialTheme.colorScheme.error, MaterialTheme.colorScheme.errorContainer, Icons.Default.CloudOff)
+        sseState == SseConnectionState.LIVE ->
+            Quad("Live Sync", khata.receivable, khata.receivableContainer, Icons.Default.CloudDone)
         else ->
             Quad("Synced", khata.receivable, khata.receivableContainer, Icons.Default.CloudDone)
     }
@@ -171,10 +176,18 @@ fun DesktopSyncHubScreen(
     onRefreshDesktopBackups: () -> Unit,
     onTriggerDesktopBackup: () -> Unit,
     onUnpair: () -> Unit,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    sseState: SseConnectionState = SseConnectionState.DISCONNECTED,
+    onActivateSharedNow: () -> Unit = {},
+    onFullResync: () -> Unit = {},
+    onUpdateDesktopIp: (String) -> Unit = {}
 ) {
     val khata = LocalKhataColors.current
     var showUnpairConfirm by remember { mutableStateOf(false) }
+    var showUpdateIpDialog by remember { mutableStateOf(false) }
+    var desktopIpInput by remember(pairedCredentials?.baseUrl) {
+        mutableStateOf(pairedCredentials?.baseUrl ?: "https://192.168.1.")
+    }
 
     LaunchedEffect(pairedCredentials != null && syncMeta.syncMode == SyncMode.SHARED_ACTIVE) {
         if (pairedCredentials != null && syncMeta.syncMode == SyncMode.SHARED_ACTIVE) {
@@ -296,9 +309,21 @@ fun DesktopSyncHubScreen(
 
                     SyncMetaRow("Sync Mode", syncMeta.syncMode.name.replace("_", " "))
                     SyncMetaRow(
+                        "Live Stream",
+                        when {
+                            pairedCredentials == null || syncMeta.syncMode != SyncMode.SHARED_ACTIVE -> "Not Active"
+                            sseState == SseConnectionState.LIVE -> "Live (SSE Connected)"
+                            sseState == SseConnectionState.CONNECTING -> "Connecting…"
+                            sseState == SseConnectionState.REVOKED -> "Revoked"
+                            sseState == SseConnectionState.CERT_ERROR -> "Certificate Mismatch"
+                            else -> "Standby / Reconnecting"
+                        }
+                    )
+                    SyncMetaRow(
                         "Last Synced",
                         if (syncMeta.lastSyncedAtMs > 0L) Money.formatDateTimeDisplay(syncMeta.lastSyncedAtMs) else "Never"
                     )
+                    SyncMetaRow("Sync Cursor", "#${syncMeta.lastSyncCursor}")
                     SyncMetaRow("Pending Offline Queue", "${pendingOps.size} operation(s)")
                     SyncMetaRow("Profile Conflicts", "${conflicts.size} unresolved")
                     if (visualFingerprint != null) {
@@ -342,6 +367,22 @@ fun DesktopSyncHubScreen(
                             Text("Pair with Desktop over Local Wi-Fi")
                         }
                     } else {
+                        if (syncMeta.syncMode == SyncMode.LOCAL_ONLY) {
+                            Button(
+                                enabled = !isSyncing,
+                                onClick = onActivateSharedNow,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(50.dp)
+                                    .testTag("btn_activate_shared_sync"),
+                                shape = RoundedCornerShape(14.dp)
+                            ) {
+                                Icon(Icons.Default.CloudSync, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("Activate Shared Sync & Pull Desktop Data")
+                            }
+                        }
+
                         if (syncMeta.syncMode == SyncMode.SHARED_ACTIVE) {
                             Button(
                                 enabled = !isSyncing,
@@ -363,6 +404,38 @@ fun DesktopSyncHubScreen(
                                 }
                                 Spacer(Modifier.width(8.dp))
                                 Text(if (isSyncing) "Syncing with Desktop…" else "Sync Now")
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    enabled = !isSyncing,
+                                    onClick = onFullResync,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(46.dp)
+                                        .testTag("btn_full_resync"),
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Full Re-Sync", maxLines = 1)
+                                }
+                                OutlinedButton(
+                                    enabled = !isSyncing,
+                                    onClick = { showUpdateIpDialog = true },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(46.dp)
+                                        .testTag("btn_update_desktop_ip"),
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    Icon(Icons.Default.WifiFind, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Update IP", maxLines = 1)
+                                }
                             }
                         }
 
@@ -536,6 +609,46 @@ fun DesktopSyncHubScreen(
             }
         )
     }
+
+    if (showUpdateIpDialog) {
+        AlertDialog(
+            onDismissRequest = { showUpdateIpDialog = false },
+            containerColor = LocalKhataColors.current.elevatedSurface,
+            title = { Text("Update Desktop Wi-Fi IP") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "If your pharmacy router assigned a new IP address to the Windows PC, enter it below. Your pinned TLS security fingerprint will still be verified automatically.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = desktopIpInput,
+                        onValueChange = { desktopIpInput = it },
+                        label = { Text("Desktop IP or HTTPS URL") },
+                        placeholder = { Text("192.168.1.42 or https://192.168.1.42:8443") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("input_update_desktop_ip")
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = desktopIpInput.isNotBlank(),
+                    onClick = {
+                        showUpdateIpDialog = false
+                        onUpdateDesktopIp(desktopIpInput.trim())
+                    },
+                    modifier = Modifier.testTag("btn_confirm_update_desktop_ip")
+                ) { Text("Verify & Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showUpdateIpDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
 }
 
 @Composable
@@ -566,7 +679,8 @@ fun DesktopPairingScreen(
     onPairWithManualCode: (baseUrl: String, verifiedPin: String, code: String) -> Unit,
     onGoToMigration: () -> Unit,
     onActivateSharedDirectly: (Long) -> Unit,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    scanResetKey: Int = 0
 ) {
     var modeTab by remember { mutableIntStateOf(0) } // 0 = QR Scan, 1 = Manual Code + Fingerprint
     var manualUrl by remember { mutableStateOf("https://192.168.1.") }
@@ -633,14 +747,14 @@ fun DesktopPairingScreen(
                     }
                     Spacer(Modifier.height(8.dp))
                     OutlinedButton(
-                        onClick = { onActivateSharedDirectly(justPaired.initialCursor) },
+                        onClick = { onActivateSharedDirectly(justPaired.recommendedSinceCursor) },
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(48.dp)
                             .testTag("btn_post_pair_activate_direct"),
                         shape = RoundedCornerShape(14.dp)
                     ) {
-                        Text("Start Syncing Now (No Local Data to Migrate)")
+                        Text("Start Syncing Now (Pull Desktop Records)")
                     }
                 }
                 return@Column
@@ -663,9 +777,12 @@ fun DesktopPairingScreen(
             }
 
             if (modeTab == 0) {
-                QrScannerCameraView(onQrDecoded = { raw ->
-                    if (!isBusy) onPairWithQr(raw)
-                })
+                QrScannerCameraView(
+                    onQrDecoded = { raw ->
+                        if (!isBusy) onPairWithQr(raw)
+                    },
+                    scanResetKey = scanResetKey
+                )
                 KhataCard(modifier = Modifier.fillMaxWidth()) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -676,7 +793,7 @@ fun DesktopPairingScreen(
                     }
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        text = "Open Happy Pharmacy Desktop -> Settings -> Pair Android Device. The QR code carries the desktop's local HTTPS address, 120-second single-use pairing code, and pinned SHA-256 certificate hash.",
+                        text = "Open Happy Pharmacy Desktop -> Settings -> Pair Android Device. The QR code carries the desktop's local HTTPS address, 3-minute single-use pairing code, and pinned SHA-256 certificate hash.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -740,8 +857,8 @@ fun DesktopPairingScreen(
                     OutlinedTextField(
                         value = manualUrl,
                         onValueChange = { manualUrl = it },
-                        label = { Text("Desktop Local HTTPS URL") },
-                        placeholder = { Text("https://192.168.1.42:8443") },
+                        label = { Text("Desktop Local IP or HTTPS URL") },
+                        placeholder = { Text("192.168.1.42 or https://192.168.1.42:8443") },
                         singleLine = true,
                         modifier = Modifier
                             .fillMaxWidth()

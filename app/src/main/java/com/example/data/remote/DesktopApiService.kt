@@ -64,7 +64,8 @@ interface DesktopApiService {
     suspend fun updateAccount(
         @Path("id") accountId: String,
         @Header("Idempotency-Key") idempotencyKey: String,
-        @Body request: UpdateAccountRequestDto
+        @Body request: UpdateAccountRequestDto,
+        @Header("X-Expected-Version") expectedVersion: Int? = request.expectedVersion
     ): Response<AccountMutationResponseDto>
 
     // 4.3 Ledger Transactions, Payments & Reversals
@@ -124,14 +125,21 @@ interface DesktopApiService {
     @PUT("api/v1/settings")
     suspend fun updateSettings(
         @Header("Idempotency-Key") idempotencyKey: String,
-        @Body request: UpdateSettingsRequestDto
+        @Body request: UpdateSettingsRequestDto,
+        @Header("X-Expected-Version") expectedVersion: Int? = request.expectedVersion
     ): Response<BusinessSettingsDto>
 
     @GET("api/v1/sync/changes")
     suspend fun getSyncChanges(
         @Query("sinceCursor") sinceCursor: Long,
-        @Query("limit") limit: Int = 200
+        @Query("limit") limit: Int = 200,
+        @Query("ackCursor") ackCursor: Long? = null
     ): Response<SyncChangesResponseDto>
+
+    @POST("api/v1/sync/ack")
+    suspend fun acknowledgeSync(
+        @Body request: SyncAckRequestDto
+    ): Response<SyncAckResponseDto>
 
     @GET("api/v1/backups/metadata")
     suspend fun getBackupMetadata(): Response<BackupListResponseDto>

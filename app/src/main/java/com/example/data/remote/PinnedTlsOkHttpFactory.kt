@@ -141,6 +141,41 @@ object PinEncoding {
  *   (loopback allowed strictly when `allowLoopback == true` in automated unit tests).
  */
 object PrivateLanGuard {
+    /**
+     * Normalizes user-entered desktop addresses such as `192.168.1.42`, `192.168.1.42:8443`,
+     * or `https://192.168.1.42:8443/` into a validated local HTTPS base URL.
+     * Explicit `http://` inputs remain strictly rejected.
+     */
+    fun normalizeManualHttpsUrl(
+        rawInput: String,
+        defaultPort: Int = 8443,
+        allowLoopback: Boolean = false
+    ): String {
+        val trimmed = rawInput.trim().trimEnd('/')
+        if (trimmed.isEmpty()) {
+            throw UnsafeTransportException("Desktop server address cannot be empty.")
+        }
+        val lower = trimmed.lowercase()
+        if (lower.startsWith("http://")) {
+            throw UnsafeTransportException("Cleartext HTTP is prohibited. Desktop backend must use local HTTPS.")
+        }
+        val withScheme = if (lower.startsWith("https://")) trimmed else "https://$trimmed"
+        val parsed = withScheme.toHttpUrlOrNull()
+            ?: throw UnsafeTransportException("Invalid desktop server URL. Use e.g. 192.168.1.42 or https://192.168.1.42:8443.")
+        val hadExplicitPort = withScheme.substringAfter("https://")
+            .substringBefore("/")
+            .let { authority ->
+                if (authority.startsWith("[")) authority.contains("]:") else authority.contains(":")
+            }
+        val normalized = if (!hadExplicitPort && parsed.port == 443) {
+            parsed.newBuilder().port(defaultPort).build()
+        } else {
+            parsed
+        }
+        val validated = validateLocalHttpsUrl(normalized.toString(), allowLoopback)
+        return "https://${validated.host}:${validated.port}"
+    }
+
     fun validateLocalHttpsUrl(urlString: String, allowLoopback: Boolean = false): HttpUrl {
         val parsed = urlString.trim().toHttpUrlOrNull()
             ?: throw UnsafeTransportException("Invalid desktop server URL.")
@@ -215,7 +250,19 @@ class PinnedSpkiTrustManager(
             throw CertificateException("No pinned desktop certificate configured. Pair device first.")
         }
         val leaf = chain[0]
-        leaf.checkValidity()
+        try {
+            leaf.checkValidity()
+        } catch (e: java.security.cert.CertificateNotYetValidException) {
+            throw CertificateException(
+                "Desktop TLS certificate is not yet valid. Check that the date and time match on both phone and PC.",
+                e
+            )
+        } catch (e: java.security.cert.CertificateExpiredException) {
+            throw CertificateException(
+                "Desktop TLS certificate has expired. Restart Happy Pharmacy Desktop or check device date/time.",
+                e
+            )
+        }
         val actualPin = PinEncoding.computeSpkiPinSha256(leaf)
         val matched = expectedPins.any { PinEncoding.pinsMatchConstantTime(it, actualPin) }
         if (!matched) {
@@ -251,7 +298,37 @@ object PinnedTlsOkHttpFactory {
                 val creds = vault.getPairedCredentials()
                 if (creds != null) creds.deviceToken to creds.androidDeviceId else null
             },
-            allowLoopbackForTests = allowLoopbackForTests
+            allowLoopbackForTests = allowLoopbackForTests,
+            readTimeoutSeconds = 15L,
+            defaultAcceptHeader = "application/json",
+            retryOnConnectionFailure = false
+        )
+    }
+
+    /**
+     * Builds an OkHttpClient dedicated to the long-lived Server-Sent Events stream
+     * (`GET /api/v1/events`) using the exact same SPKI certificate pinning, private-LAN guard,
+     * dynamic desktop base URL, and Bearer + X-Device-Id authentication.
+     *
+     * Uses a 65-second read timeout (~2.5x the desktop's 25-second SSE heartbeat interval)
+     * so half-open Wi-Fi sockets are detected promptly and reconnected cleanly.
+     */
+    fun createPairedSseClient(
+        vault: CredentialVault,
+        allowLoopbackForTests: Boolean = false,
+        readTimeoutSeconds: Long = 65L
+    ): OkHttpClient {
+        return createClient(
+            pinsProvider = { vault.getPairedCredentials()?.allowedPins().orEmpty() },
+            baseUrlProvider = { vault.getPairedCredentials()?.baseUrl },
+            authProvider = {
+                val creds = vault.getPairedCredentials()
+                if (creds != null) creds.deviceToken to creds.androidDeviceId else null
+            },
+            allowLoopbackForTests = allowLoopbackForTests,
+            readTimeoutSeconds = readTimeoutSeconds,
+            defaultAcceptHeader = "text/event-stream",
+            retryOnConnectionFailure = false
         )
     }
 
@@ -272,7 +349,10 @@ object PinnedTlsOkHttpFactory {
             pinsProvider = { setOf(pinnedSpkiSha256) },
             baseUrlProvider = { baseUrl },
             authProvider = { null },
-            allowLoopbackForTests = allowLoopbackForTests
+            allowLoopbackForTests = allowLoopbackForTests,
+            readTimeoutSeconds = 15L,
+            defaultAcceptHeader = "application/json",
+            retryOnConnectionFailure = false
         )
     }
 
@@ -326,7 +406,10 @@ object PinnedTlsOkHttpFactory {
         pinsProvider: () -> Set<String>,
         baseUrlProvider: () -> String?,
         authProvider: () -> Pair<String, String>?,
-        allowLoopbackForTests: Boolean
+        allowLoopbackForTests: Boolean,
+        readTimeoutSeconds: Long = 15L,
+        defaultAcceptHeader: String = "application/json",
+        retryOnConnectionFailure: Boolean = true
     ): OkHttpClient {
         val trustManager = PinnedSpkiTrustManager(pinsProvider)
         val sslContext = SSLContext.getInstance("TLS")
@@ -370,7 +453,9 @@ object PinnedTlsOkHttpFactory {
                 builder.header("Authorization", "Bearer $token")
                 builder.header("X-Device-Id", deviceId)
             }
-            builder.header("Accept", "application/json")
+            if (original.header("Accept") == null) {
+                builder.header("Accept", defaultAcceptHeader)
+            }
             proceedGuarded(chain, builder.build(), allowLoopbackForTests)
         }
 
@@ -380,9 +465,9 @@ object PinnedTlsOkHttpFactory {
             .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS))
             .followRedirects(false)
             .followSslRedirects(false)
-            .retryOnConnectionFailure(false)
+            .retryOnConnectionFailure(retryOnConnectionFailure)
             .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(readTimeoutSeconds, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
             .addInterceptor(dynamicUrlAndSecurityInterceptor)
             .build()

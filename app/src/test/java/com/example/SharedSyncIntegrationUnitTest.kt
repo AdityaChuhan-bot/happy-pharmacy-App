@@ -221,6 +221,7 @@ class SharedSyncIntegrationUnitTest {
                     )
                 )
             )
+            server.enqueue(MockResponse().setResponseCode(200).setBody("""{"acknowledged":true,"ackedCursor":11,"latestCursor":11,"pendingChanges":0}"""))
 
             val coordinator = SyncCoordinator(store = store, vault = vault, allowLoopbackForTests = true)
             val outcome = coordinator.syncNow()
@@ -399,6 +400,7 @@ class SharedSyncIntegrationUnitTest {
                     )
                 )
             )
+            server.enqueue(MockResponse().setResponseCode(200).setBody("""{"acknowledged":true,"ackedCursor":20,"latestCursor":20,"pendingChanges":0}"""))
 
             val coordinator = SyncCoordinator(store = store, vault = vault, allowLoopbackForTests = true)
             val outcome = coordinator.syncNow()
@@ -589,6 +591,7 @@ class SharedSyncIntegrationUnitTest {
                     )
                 )
             )
+            server.enqueue(MockResponse().setResponseCode(200).setBody("""{"acknowledged":true,"ackedCursor":31,"latestCursor":31,"pendingChanges":0}"""))
 
             val coordinator = SyncCoordinator(store = store, vault = vault, allowLoopbackForTests = true)
             val outcome = coordinator.syncNow()
@@ -616,6 +619,7 @@ class SharedSyncIntegrationUnitTest {
                     )
                 )
             )
+            server.enqueue(MockResponse().setResponseCode(200).setBody("""{"acknowledged":true,"ackedCursor":31,"latestCursor":31,"pendingChanges":0}"""))
             coordinator.resolveConflictKeepServer(conflict.conflictId)
             assertEquals("Neha Verma (Desktop Edit)", store.accounts[custId]?.name)
             assertEquals(0, store.conflicts.values.count { !it.resolved })
@@ -679,6 +683,9 @@ class SharedSyncIntegrationUnitTest {
                         moshi.adapter(SyncChangesResponseDto::class.java).toJson(
                             SyncChangesResponseDto(fromCursor = 0L, nextCursor = 40L, hasMore = false)
                         )
+                    )
+                    "/api/v1/sync/ack" -> MockResponse().setResponseCode(200).setBody(
+                        """{"acknowledged":true,"ackedCursor":40,"latestCursor":40,"pendingChanges":0}"""
                     )
                     else -> MockResponse().setResponseCode(404)
                 }
@@ -780,6 +787,7 @@ class SharedSyncIntegrationUnitTest {
                     )
                 )
             )
+            newServer.enqueue(MockResponse().setResponseCode(200).setBody("""{"acknowledged":true,"ackedCursor":55,"latestCursor":55,"pendingChanges":0}"""))
 
             val store = FakeSyncStore(
                 SyncStateMetaEntity(
